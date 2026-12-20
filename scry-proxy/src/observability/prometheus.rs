@@ -388,13 +388,20 @@ fn export_uptime(output: &mut String, metrics: &ProxyMetrics) {
 /// Sentinel backend label used when no per-backend circuit breaker is
 /// currently registered (feature disabled, or connection pooling disabled so
 /// no backend pool/breaker was ever created). Chosen approach (P4 §4.5):
-/// always emit the `scry_circuit_breaker_*` family with one `backend="none"`
-/// series of zeros, rather than omitting the family entirely, so a scraper
-/// can tell "no breakers registered" apart from "the whole feature isn't
-/// wired" (which would show no HELP/TYPE lines at all) — and apart from a
-/// real, healthy backend (which always carries its own backend name label,
-/// never the literal string `"none"`).
-const NO_BREAKER_SENTINEL: &str = "none";
+/// always emit the `scry_circuit_breaker_*` family with one
+/// `backend="__none__"` series of zeros, rather than omitting the family
+/// entirely, so a scraper can tell "no breakers registered" apart from "the
+/// whole feature isn't wired" (which would show no HELP/TYPE lines at all)
+/// — and apart from a real, healthy backend (which always carries its own
+/// backend name label). The value is deliberately collision-proof: it is a
+/// reserved, double-underscore-wrapped token that no real backend/database
+/// would plausibly be named, so a backend literally named `none` (a legal
+/// name) still reports under its own name without colliding with this
+/// sentinel.
+///
+/// Dashboards or alerts matching `backend="none"` must be migrated to
+/// `backend="__none__"` (see scry-proxy#20).
+const NO_BREAKER_SENTINEL: &str = "__none__";
 
 fn export_circuit_breaker_metrics(output: &mut String, metrics: &ProxyMetrics) {
     let breakers = metrics.circuit_breaker_metrics_all();
@@ -402,9 +409,11 @@ fn export_circuit_breaker_metrics(output: &mut String, metrics: &ProxyMetrics) {
     // Emit HELP/TYPE once, then one labeled series per backend (or the
     // sentinel series when empty) so a single bad backend is visible in
     // isolation (P3 §4.1) AND the family itself is always present (P4 §4.5).
+    // The HELP text interpolates NO_BREAKER_SENTINEL so it cannot drift
+    // from the emitted sentinel value.
     writeln!(
         output,
-        "# HELP scry_circuit_breaker_state Circuit breaker state (0=Closed, 1=Open, 2=HalfOpen); backend=\"none\" is a sentinel meaning no per-backend breaker is currently registered"
+        "# HELP scry_circuit_breaker_state Circuit breaker state (0=Closed, 1=Open, 2=HalfOpen); backend=\"{NO_BREAKER_SENTINEL}\" is a sentinel meaning no per-backend breaker is currently registered"
     )
     .unwrap();
     writeln!(output, "# TYPE scry_circuit_breaker_state gauge").unwrap();
