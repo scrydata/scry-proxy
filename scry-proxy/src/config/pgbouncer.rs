@@ -26,18 +26,35 @@ use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use ini::Ini;
 
-use super::{Config, PoolingStrategy};
+use super::{redacted_opt, Config, PoolingStrategy};
 
 /// A parsed database entry from pgbouncer.ini [databases] section.
 ///
 /// Format: `dbname = host=HOST port=PORT dbname=DBNAME user=USER password=PASSWORD`
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DatabaseEntry {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub dbname: Option<String>,
     pub user: Option<String>,
     pub password: Option<String>,
+}
+
+// Manual Debug so the pgbouncer.ini [databases] password never renders in
+// logs/panics (P1 §4.7) — same gap #16/#25 closed for DatabaseConfig. The
+// password is shown via `redacted_opt` (presence-only), so whether a password
+// is set stays visible while its value never is. `PgBouncerConfig`'s derived
+// `Debug` delegates to this impl through its `databases` map.
+impl std::fmt::Debug for DatabaseEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseEntry")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("dbname", &self.dbname)
+            .field("user", &self.user)
+            .field("password", &redacted_opt(&self.password))
+            .finish()
+    }
 }
 
 impl DatabaseEntry {
@@ -1020,5 +1037,70 @@ default_pool_size = 10
 
         // IndexMap guarantees insertion order, so we always get the first inserted database
         assert_eq!(config.backend.host, "host1.example.com");
+    }
+
+    // ============================================
+    // Redacting Debug Tests (SCR-25 / GitHub #27)
+    // ============================================
+
+    // Obviously fake test password — not a real credential. Deliberately
+    // shaped so gitleaks' generic-secret rules don't read it as a real key
+    // (see .github/workflows/ci.yml secret-scan).
+    const FAKE_TEST_PASSWORD: &str = "obviously-fake-test-password";
+
+    #[test]
+    fn debug_redacts_password_in_database_entry() {
+        // Distinctive fake password that would be obvious in any leak.
+        let entry = DatabaseEntry::parse(&format!(
+            "host=db.example.com port=5432 dbname=prod user=app password={FAKE_TEST_PASSWORD}"
+        ));
+
+        let dbg = format!("{entry:?}");
+        assert!(
+            !dbg.contains(FAKE_TEST_PASSWORD),
+            "DatabaseEntry Debug leaked the password: {dbg}"
+        );
+        // Non-secret fields still render as before.
+        assert!(dbg.contains("db.example.com"));
+        assert!(dbg.contains("prod"));
+        assert!(dbg.contains("app"));
+    }
+
+    #[test]
+    fn debug_redacts_password_in_pgbouncer_config() {
+        let content = format!(
+            r#"
+[databases]
+mydb = host=localhost port=5432 dbname=mydb user=postgres password={FAKE_TEST_PASSWORD}
+"#
+        );
+
+        let file = create_temp_ini(&content);
+        let config = PgBouncerConfig::from_file(file.path()).unwrap();
+
+        let dbg = format!("{config:?}");
+        assert!(
+            !dbg.contains(FAKE_TEST_PASSWORD),
+            "PgBouncerConfig Debug leaked the password: {dbg}"
+        );
+        // The entry itself is still visible (minus the secret).
+        assert!(dbg.contains("mydb"));
+    }
+
+    #[test]
+    fn debug_distinguishes_set_vs_unset_password() {
+        // Presence-only redaction: `redacted_opt` shows `Some(RedactedSecret)`
+        // vs `None`, so a password being set stays visible without leaking it.
+        let with_pw =
+            DatabaseEntry::parse(&format!("host=localhost password={FAKE_TEST_PASSWORD}"));
+        let without_pw = DatabaseEntry::parse("host=localhost");
+
+        let dbg_set = format!("{with_pw:?}");
+        let dbg_unset = format!("{without_pw:?}");
+
+        assert!(!dbg_set.contains(FAKE_TEST_PASSWORD), "Debug leaked the password: {dbg_set}");
+        assert_ne!(dbg_set, dbg_unset, "set/unset password not distinguishable");
+        assert!(dbg_set.contains("Some(<redacted>)"), "unexpected set rendering: {dbg_set}");
+        assert!(dbg_unset.contains("password: None"), "unexpected unset rendering: {dbg_unset}");
     }
 }

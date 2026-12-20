@@ -680,11 +680,13 @@ impl AdminConsole {
     /// never read or formatted.
     ///
     /// `config.databases` (per-database backend overrides, each with their
-    /// own `password`) is deliberately NOT dumped here: today those don't have
-    /// a redacting `Debug` of their own (a separate, narrower pre-existing gap
-    /// — see report), so the safest thing this handler can do is not touch
-    /// them at all, exactly like `SHOW DATABASES` already doesn't emit
-    /// per-database passwords.
+    /// own `password`) is deliberately NOT dumped here: those entries'
+    /// per-entry `Debug` redacts the password (see `config/pgbouncer.rs` /
+    /// #27, and `DatabaseConfig` in `config/mod.rs` per #16), but `SHOW
+    /// CONFIG` deliberately emits no per-database rows at all — exactly like
+    /// `SHOW DATABASES` already doesn't emit per-database passwords — so
+    /// there is nothing to redact in this output and nothing to accidentally
+    /// leak.
     fn show_config(&self) -> Result<AdminResponse> {
         let cfg = &self.handles.config;
         let default_cfg = Config::default();
