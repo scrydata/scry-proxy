@@ -369,13 +369,20 @@ async fn metrics_scrape_circuit_breaker_family_present_with_no_backend_registere
         "circuit breaker family must be present even with zero backends registered: {body}"
     );
     assert!(
-        body.contains("scry_circuit_breaker_state{backend=\"none\"} 0"),
-        "expected the documented backend=\"none\" sentinel series: {body}"
+        body.contains("scry_circuit_breaker_state{backend=\"__none__\"} 0"),
+        "expected the documented backend=\"__none__\" sentinel series: {body}"
     );
-    assert!(body.contains("scry_circuit_breaker_consecutive_failures{backend=\"none\"} 0"));
-    assert!(body.contains("scry_circuit_breaker_consecutive_successes{backend=\"none\"} 0"));
-    assert!(body.contains("scry_circuit_breaker_requests_allowed_total{backend=\"none\"} 0"));
-    assert!(body.contains("scry_circuit_breaker_requests_rejected_total{backend=\"none\"} 0"));
+    assert!(body.contains("scry_circuit_breaker_consecutive_failures{backend=\"__none__\"} 0"));
+    assert!(body.contains("scry_circuit_breaker_consecutive_successes{backend=\"__none__\"} 0"));
+    assert!(body.contains("scry_circuit_breaker_requests_allowed_total{backend=\"__none__\"} 0"));
+    assert!(body.contains("scry_circuit_breaker_requests_rejected_total{backend=\"__none__\"} 0"));
+    // The old, collision-prone sentinel value must not resurface: no sample
+    // line may use backend="none" (the HELP line documents the new value
+    // only, so any bare `backend="none"` here means a regression).
+    assert!(
+        !body.contains("{backend=\"none\"}"),
+        "the old backend=\"none\" sentinel must not appear: {body}"
+    );
 }
 
 #[tokio::test]
@@ -403,13 +410,66 @@ async fn metrics_scrape_circuit_breaker_family_present_with_real_backend_registe
         body.contains("scry_circuit_breaker_state{backend=\"primary\"}"),
         "expected the real backend's series: {body}"
     );
-    // Note: the HELP text itself documents the `backend="none"` sentinel
+    // Note: the HELP text itself documents the `backend="__none__"` sentinel
     // convention (without curly braces), so it always mentions the string
-    // `backend="none"`; check for an actual *sample line* using the sentinel
-    // (curly-brace label form) instead, which must disappear once a real
-    // breaker is registered.
+    // `backend="__none__"`; check for an actual *sample line* using the
+    // sentinel (curly-brace label form) instead, which must disappear once
+    // a real breaker is registered.
     assert!(
-        !body.contains("{backend=\"none\"}"),
-        "the none sentinel sample must not appear once a real breaker is registered: {body}"
+        !body.contains("{backend=\"__none__\"}"),
+        "the __none__ sentinel sample must not appear once a real breaker is registered: {body}"
+    );
+}
+
+#[tokio::test]
+async fn metrics_scrape_real_backend_named_none_reports_under_its_own_name() {
+    // A backend literally named `none` is a legal name. Its series must be
+    // present under its own name and must not be confused with (or replaced
+    // by) the no-breakers sentinel. This is the collision guard from
+    // scry-proxy#20: if NO_BREAKER_SENTINEL is ever reverted to the
+    // collision-prone `"none"`, the old code could not distinguish this
+    // real backend's samples from the "no breakers registered" zeros — the
+    // exact-string sample assertions below (which require the state sample
+    // to reflect real recorded state, not the sentinel zero) and the
+    // sentinel-absence check together fail.
+    let (addr, metrics) = spawn_metrics_server_with_handle("127.0.0.1", false).await;
+
+    let breaker_config = scry::config::CircuitBreakerConfig {
+        enabled: true,
+        failure_threshold: 5,
+        success_threshold: 2,
+        window_secs: 30,
+        open_timeout_secs: 60,
+        use_health_monitor: false,
+    };
+    let cb = std::sync::Arc::new(scry::resilience::CircuitBreaker::new(breaker_config, None));
+
+    // Drive the breaker so its state sample is distinguishable from a
+    // zero-valued sentinel sample: one consecutive failure recorded.
+    cb.record_failure();
+
+    metrics.register_circuit_breaker("none".to_string(), cb);
+
+    let (status, body) = get_body(addr, "/metrics").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    assert!(
+        body.contains("scry_circuit_breaker_state{backend=\"none\"} 0"),
+        "a real backend named `none` must report under its own name: {body}"
+    );
+    assert!(
+        body.contains("scry_circuit_breaker_consecutive_failures{backend=\"none\"} 1"),
+        "the real `none` backend's recorded failure must show under its own name: {body}"
+    );
+    // The HELP text must document the collision-proof sentinel: this trips
+    // if anyone reverts the sentinel (const and/or HELP text) back to the
+    // collision-prone `none`.
+    assert!(
+        body.contains("backend=\"__none__\" is a sentinel"),
+        "HELP text must document the reserved __none__ sentinel: {body}"
+    );
+    assert!(
+        !body.contains("{backend=\"__none__\"}"),
+        "the __none__ sentinel sample must not appear while a real (named `none`) breaker is registered: {body}"
     );
 }
