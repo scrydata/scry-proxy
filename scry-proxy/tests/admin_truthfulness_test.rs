@@ -225,6 +225,33 @@ async fn show_clients_reflects_live_connections_including_tls() {
         );
     }
 
+    // connect_time/request_time must be PgBouncer-style *absolute*
+    // wall-clock timestamps (YYYY-MM-DD HH:MM:SS UTC), not the old
+    // relative "12.345s ago" elapsed strings (GitHub issue #17). Shape
+    // check only — the exact wall-clock value depends on the host clock.
+    let connect_idx = col_index(&columns, "connect_time");
+    let request_idx = col_index(&columns, "request_time");
+    for row in &rows {
+        for (idx, name) in [(connect_idx, "connect_time"), (request_idx, "request_time")] {
+            let cell = &row[idx];
+            assert!(
+                !cell.contains("ago"),
+                "{name} must be an absolute timestamp, not a relative string, got {cell}"
+            );
+            let year: u32 = cell
+                .get(..4)
+                .and_then(|y| y.parse().ok())
+                .unwrap_or_else(|| panic!("{name} must start with a 4-digit year, got {cell}"));
+            assert!((1970..=3000).contains(&year), "{name} year out of plausible range: {cell}");
+            // Full shape: YYYY-MM-DD HH:MM:SS UTC (23 chars, dashes/colons in place).
+            assert_eq!(cell.len(), 23, "{name} must be 'YYYY-MM-DD HH:MM:SS UTC', got {cell}");
+            assert_eq!(&cell[4..5], "-", "{name} separator mismatch: {cell}");
+            assert_eq!(&cell[10..11], " ", "{name} date/time separator mismatch: {cell}");
+            assert!(cell.ends_with(" UTC"), "{name} must end with the zone marker: {cell}");
+            assert_eq!(&cell[13..14], ":", "{name} time separator mismatch: {cell}");
+        }
+    }
+
     if tls_enabled {
         assert!(
             rows.iter().any(|r| r[tls_idx] != "0"),

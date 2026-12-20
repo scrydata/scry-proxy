@@ -1271,6 +1271,11 @@ impl ProxyServer {
             // path. Admin clients are registered too (PgBouncer lists them),
             // distinguished by `ClientState::Admin`. The `ConnectionCountGuard` in
             // the spawn closure removes this entry on every exit path.
+            // One wall-clock capture shared by both timestamp fields: at
+            // registration the connection has neither a connect nor a
+            // subsequent request, so both columns honestly report the same
+            // instant.
+            let registered_wall = std::time::SystemTime::now();
             admin_handles.client_registry.register(ClientEntry {
                 conn_id,
                 addr: addr_str.clone(),
@@ -1278,7 +1283,9 @@ impl ProxyServer {
                 database: database_name.clone().unwrap_or_default(),
                 state: if is_admin { ClientState::Admin } else { ClientState::Active },
                 connect_time: std::time::Instant::now(),
+                connect_time_wall: registered_wall,
                 last_request_time: std::time::Instant::now(),
+                last_request_wall: registered_wall,
                 tls,
             });
 
