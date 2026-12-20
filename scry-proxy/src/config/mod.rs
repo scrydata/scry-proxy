@@ -288,7 +288,7 @@ pub enum AuthType {
 
 /// Database routing configuration for multi-database support
 /// Each entry defines a named database with its connection parameters
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     /// Logical name clients use to connect (matched against startup message database)
     pub name: String,
@@ -304,6 +304,21 @@ pub struct DatabaseConfig {
     pub password: String,
     /// Pool size override for this database (uses default if None)
     pub pool_size: Option<usize>,
+}
+
+// Manual Debug so the per-database password never renders in logs/panics (P1 §4.7).
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &RedactedSecret)
+            .field("pool_size", &self.pool_size)
+            .finish()
+    }
 }
 
 /// Authentication configuration
@@ -1275,16 +1290,36 @@ mod redacting_debug_tests {
         config.publisher.http_api_key = Some("API_KEY_SECRET".to_string());
         config.publisher.anonymize_salt = Some("SALT_SECRET".to_string());
         config.admin.admin_password = Some("ADMIN_SECRET_PW".to_string());
+        // Per-database passwords must redact too (SCR-21): `databases` is
+        // dynamically-sized, so this entry exercises the Vec<DatabaseConfig>
+        // Debug path that `Config::default()` (empty vec) never hits.
+        config.databases.push(DatabaseConfig {
+            name: "analytics".to_string(),
+            host: "analytics.internal".to_string(),
+            port: 5432,
+            database: "analytics".to_string(),
+            user: "analytics_ro".to_string(),
+            password: "DB_PER_DATABASE_SECRET_PW".to_string(),
+            pool_size: None,
+        });
 
         let dbg = format!("{config:?}");
 
-        for secret in ["BACKEND_SECRET_PW", "API_KEY_SECRET", "SALT_SECRET", "ADMIN_SECRET_PW"] {
+        for secret in [
+            "BACKEND_SECRET_PW",
+            "API_KEY_SECRET",
+            "SALT_SECRET",
+            "ADMIN_SECRET_PW",
+            "DB_PER_DATABASE_SECRET_PW",
+        ] {
             assert!(!dbg.contains(secret), "Debug output leaked secret {secret}");
         }
         // The redaction placeholder should be present where secrets were set.
         assert!(dbg.contains("<redacted>"), "expected redaction placeholder in: {dbg}");
         // Presence (Some/None) of optional secrets is still observable.
         assert!(dbg.contains("Some(<redacted>)"));
+        // The databases section redacts the per-database password.
+        assert!(dbg.contains("password: <redacted>"));
     }
 
     #[test]
