@@ -9,11 +9,15 @@
 //!
 //! Design constraints (see task brief):
 //! - Registration is O(1) bookkeeping at connect/disconnect. The proxied byte
-//!   stream and per-query hot path are untouched — no per-query locking.
+//!   stream and per-query hot path are untouched — no per-query locking. Per
+//!   -request state (`request_time`) lives in a lock-free shared
+//!   [`RequestClock`](super::request_clock::RequestClock) cell, not in this
+//!   registry (GitHub issue scrydata/scry-proxy#31).
 //! - No false state: a [`ClientEntry`] exists iff the connection is live
 //!   (register once identity is known, deregister on every exit path via the
 //!   connection's RAII guard).
 
+use super::request_clock::SharedRequestClock;
 use crate::config::Config;
 use crate::proxy::PoolManager;
 use parking_lot::RwLock;
@@ -25,9 +29,11 @@ use tokio::task::AbortHandle;
 
 /// Coarse lifecycle state of a client connection.
 ///
-/// Deliberately coarse for 1.0: it is set at connect and can be cheaply nudged
-/// at natural boundaries, but is never updated per-query (that would add
-/// hot-path locking against the <1ms latency budget).
+/// Deliberately coarse: it is set at connect and never updated per-query
+/// (that would add hot-path locking against the <1ms latency budget). Per
+/// -request *timestamps* are tracked separately, in the lock-free
+/// [`RequestClock`](super::request_clock::RequestClock) carried by
+/// [`ClientEntry`] — this enum is lifecycle state only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientState {
     /// Handshake/startup completed; connection is serving (or idle between)
@@ -60,15 +66,14 @@ pub struct ClientEntry {
     /// `SystemTime` can jump with NTP corrections, so the monotonic value
     /// stays the source of truth for durations.
     pub connect_time_wall: SystemTime,
-    /// Last time the state was touched (monotonic). For 1.0 this equals
-    /// `connect_time` unless a caller cheaply updates it at a natural
-    /// boundary.
-    pub last_request_time: Instant,
-    /// Wall-clock capture of `last_request_time`, updated by
-    /// [`ClientRegistry::touch`] and rendered as `SHOW CLIENTS`'
-    /// `request_time` column. Same monotonic/wall-clock split as
-    /// `connect_time_wall`.
-    pub last_request_wall: SystemTime,
+    /// Shared last-request clock for this connection (GitHub issue
+    /// scrydata/scry-proxy#31). The `ConnectionHandler` stores to it once
+    /// per logical client request (lock-free, relaxed atomics — never this
+    /// registry's lock); `SHOW CLIENTS` reads it to render `request_time`.
+    /// Initialized to the registration instants, so `request_time` equals
+    /// `connect_time` until the first request. `Arc`-shared, so `Clone` of
+    /// this entry is cheap and observes live updates.
+    pub request_clock: SharedRequestClock,
     /// Whether the client transport was upgraded to TLS.
     pub tls: bool,
 }
@@ -157,19 +162,6 @@ impl ClientRegistry {
             }
         }
         matched
-    }
-
-    /// Best-effort update of a live entry's coarse state, `last_request_time`
-    /// and `last_request_wall`.
-    ///
-    /// Intended for natural boundaries only (not per-query). No-op if the entry
-    /// is gone.
-    pub fn touch(&self, conn_id: u64, state: ClientState) {
-        if let Some(entry) = self.inner.write().get_mut(&conn_id) {
-            entry.state = state;
-            entry.last_request_time = Instant::now();
-            entry.last_request_wall = SystemTime::now();
-        }
     }
 
     /// Number of live connections.

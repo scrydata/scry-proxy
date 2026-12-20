@@ -5,6 +5,7 @@ mod connection_state;
 mod event_batcher;
 mod mode_enforcer;
 mod pool_manager;
+mod request_clock;
 mod server;
 mod tcp_pool;
 mod transaction;
@@ -22,6 +23,7 @@ pub use pool_manager::{
     AcquireError, ConnectionTaken, ManagedConnection, PoolManager, PoolManagerConfig,
     StickyConnectionInfo,
 };
+pub use request_clock::{RequestClock, SharedRequestClock};
 pub use server::ProxyServer;
 pub use tcp_pool::{PoolStatus, TcpConnectionPool};
 pub use transaction::{TransactionState, TransactionTracker};
