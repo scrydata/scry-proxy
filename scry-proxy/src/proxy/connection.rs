@@ -1,3 +1,4 @@
+use super::request_clock::SharedRequestClock;
 use super::{
     AcquireError, ConnectionState, EventBatcher, ModeEnforcer, PendingExecution, PoolManager,
     PoolingMode, PreparedStatement, PreparedStatementCache, TransactionTracker,
@@ -305,6 +306,11 @@ pub struct ConnectionHandler {
     metrics: Arc<ProxyMetrics>,
     startup_data: Vec<u8>,
     authenticator: Option<Arc<FileAuthenticator>>,
+    /// Shared last-request clock for this connection's `ClientEntry` (GitHub
+    /// issue scrydata/scry-proxy#31). Marked once per logical client request
+    /// (simple `Query`, extended-protocol `Bind`) so `SHOW CLIENTS`'
+    /// `request_time` advances. Lock-free: two clock reads + relaxed stores.
+    request_clock: SharedRequestClock,
 }
 
 impl ConnectionHandler {
@@ -319,6 +325,7 @@ impl ConnectionHandler {
         metrics: Arc<ProxyMetrics>,
         startup_data: Vec<u8>,
         authenticator: Option<Arc<FileAuthenticator>>,
+        request_clock: SharedRequestClock,
     ) -> Self {
         Self {
             client_stream,
@@ -330,6 +337,7 @@ impl ConnectionHandler {
             metrics,
             startup_data,
             authenticator,
+            request_clock,
         }
     }
 
@@ -1203,6 +1211,12 @@ impl ConnectionHandler {
                                         // execution's span. This `set_pending` overwrites whatever
                                         // Parse stored (a `Span::none()` placeholder, so nothing
                                         // real is discarded).
+                                        // scry-proxy#31: mark the shared request clock ONCE per
+                                        // extended-protocol request, at Bind — the same
+                                        // "becomes executable" point the span is created at.
+                                        // Parse alone doesn't execute; Execute/Sync after a
+                                        // cached Bind would double-count. Lock-free.
+                                        self.request_clock.mark_request();
                                         stmt_cache.set_pending(portal, PendingExecution {
                                             span: new_query_span(connection_id, &pooling_mode_str, &backend_id, &query),
                                             query,
@@ -1224,6 +1238,9 @@ impl ConnectionHandler {
                                         }
 
                                         debug!(query = %crate::observability::loggable(query), "Simple query");
+                                        // scry-proxy#31: one mark per simple-query request
+                                        // (lock-free clock cell, shared with SHOW CLIENTS).
+                                        self.request_clock.mark_request();
                                         stmt_cache.set_pending(String::new(), PendingExecution {
                                             span: new_query_span(connection_id, &pooling_mode_str, &backend_id, query),
                                             query: query.clone(),
@@ -1617,6 +1634,10 @@ impl ConnectionHandler {
         let config_clone = Arc::clone(&self.config);
         let anon_settings = AnonymizationSettings::from_config(&self.config);
         let metrics = Arc::clone(&self.metrics);
+        // scry-proxy#31: clone the shared request-clock cell out before `self`
+        // is split into the forwarding tasks; the client->backend task marks
+        // it once per request (see the Query/Bind arms below).
+        let request_clock = Arc::clone(&self.request_clock);
         let max_stmts = self.config.protocol.max_prepared_statements;
         // Cheap, pre-formatted span attributes (Task 9, P4 §4.6). This path
         // bypasses the `PoolManager`/`ModeEnforcer` entirely (a direct,
@@ -1714,6 +1735,11 @@ impl ConnectionHandler {
                                         // Task 9 review fix (Fix 1): the real `pg_query` span is
                                         // created HERE, at Bind — the point an extended-protocol
                                         // query actually becomes executable — not at Parse.
+                                        // scry-proxy#31: one mark per extended-protocol request,
+                                        // at Bind (same "becomes executable" point as the span;
+                                        // Parse doesn't execute, Execute/Sync would double-count).
+                                        // Lock-free clock cell shared with SHOW CLIENTS.
+                                        request_clock.mark_request();
                                         let span = new_query_span(
                                             connection_id,
                                             &pooling_mode_str,
@@ -1733,6 +1759,8 @@ impl ConnectionHandler {
                                     }
                                     Message::Query { query } => {
                                         debug!(query = %crate::observability::loggable(&query), "Simple query");
+                                        // scry-proxy#31: one mark per simple-query request.
+                                        request_clock.mark_request();
                                         let span = new_query_span(
                                             connection_id,
                                             &pooling_mode_str,

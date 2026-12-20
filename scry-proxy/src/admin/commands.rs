@@ -602,7 +602,17 @@ impl AdminConsole {
                     // alongside the monotonic `Instant`s; we render the UTC
                     // absolute timestamp (see `format_wall_time`).
                     format_wall_time(entry.connect_time_wall),
-                    format_wall_time(entry.last_request_wall),
+                    // request_time: wall-clock time of the client's most
+                    // recent request (scrydata/scry-proxy#31). Read from the
+                    // connection's shared `RequestClock` cell — the
+                    // `ConnectionHandler` stores to it once per logical
+                    // request (lock-free, relaxed atomics; the registry
+                    // lock is never taken on the request path), and this
+                    // snapshot read may momentarily observe a slightly stale
+                    // value, which is documented and accepted. Initialized
+                    // to the registration instants, so `request_time`
+                    // equals `connect_time` until the first request.
+                    format_epoch_timestamp(entry.request_clock.last_request_unix_secs()),
                     // wait/wait_us/close_needed/ptr/link/remote_pid: none of
                     // these are tracked per-client today — honest zero/empty,
                     // not fabrication (candidate follow-up).

@@ -1,6 +1,6 @@
 use super::{
     AdminHandles, ClientEntry, ClientRegistry, ClientState, ConnectionHandler, EventBatcher,
-    PoolManager, PoolManagerConfig, TcpConnectionPool, WaitQueue,
+    PoolManager, PoolManagerConfig, RequestClock, SharedRequestClock, TcpConnectionPool, WaitQueue,
 };
 use crate::admin::{AdminConsole, AdminResponse, ADMIN_DATABASE};
 use crate::auth::FileAuthenticator;
@@ -1271,21 +1271,31 @@ impl ProxyServer {
             // path. Admin clients are registered too (PgBouncer lists them),
             // distinguished by `ClientState::Admin`. The `ConnectionCountGuard` in
             // the spawn closure removes this entry on every exit path.
-            // One wall-clock capture shared by both timestamp fields: at
-            // registration the connection has neither a connect nor a
-            // subsequent request, so both columns honestly report the same
-            // instant.
+            // One wall-clock capture shared by `connect_time` and the
+            // request clock's initial value: at registration the connection
+            // has neither a connect nor a subsequent request, so
+            // `request_time == connect_time` honestly (GitHub issue
+            // scrydata/scry-proxy#31). From here on the `ConnectionHandler`
+            // advances the clock cell once per request — lock-free, so the
+            // registry's write lock stays off the hot path.
             let registered_wall = std::time::SystemTime::now();
+            let connect_instant = std::time::Instant::now();
+            let request_clock: SharedRequestClock = Arc::new(RequestClock::new(registered_wall));
             admin_handles.client_registry.register(ClientEntry {
                 conn_id,
                 addr: addr_str.clone(),
                 user: user_name.clone().unwrap_or_default(),
                 database: database_name.clone().unwrap_or_default(),
                 state: if is_admin { ClientState::Admin } else { ClientState::Active },
-                connect_time: std::time::Instant::now(),
+                connect_time: connect_instant,
                 connect_time_wall: registered_wall,
-                last_request_time: std::time::Instant::now(),
-                last_request_wall: registered_wall,
+                // Admin connections go through `handle_admin_connection`,
+                // which never marks this clock — their `request_time` stays
+                // at `connect_time` by design (matching PgBouncer's console
+                // `request_time` tracking is a nice-to-have, not required;
+                // see the spec). Regular clients get the cell handed to the
+                // `ConnectionHandler` below, which marks it per request.
+                request_clock: Arc::clone(&request_clock),
                 tls,
             });
 
@@ -1335,6 +1345,7 @@ impl ProxyServer {
                     metrics,
                     startup_data,
                     authenticator,
+                    request_clock,
                 );
 
                 if let Err(e) = handler.handle().await {
