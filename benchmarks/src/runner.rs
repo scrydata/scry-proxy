@@ -302,7 +302,7 @@ pub async fn run_benchmark(config: RunConfig<'_>) -> Result<BenchmarkResults> {
             anonymize: config.anonymize,
             events_enabled: config.events_enabled,
         },
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: jiff::Timestamp::now().to_string(),
         duration_secs: duration.as_secs_f64(),
         total_queries: successful + failed,
         successful_queries: successful,

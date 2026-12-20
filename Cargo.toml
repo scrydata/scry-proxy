@@ -24,12 +24,12 @@ serde_json = "1.0"
 toml = "0.8"
 
 # Observability - OpenTelemetry
-opentelemetry = "0.21"
-opentelemetry_sdk = { version = "0.21", features = ["rt-tokio-current-thread"] }
-opentelemetry-otlp = "0.14"
+opentelemetry = "0.31"
+opentelemetry_sdk = "0.31"
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["grpc-tonic", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-tracing-opentelemetry = "0.22"
+tracing-opentelemetry = "0.32"
 
 # Query journaling - FlatBuffers / FlexBuffers
 flatbuffers = "23.5"
