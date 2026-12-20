@@ -106,21 +106,26 @@ pub fn init(config: &ObservabilityConfig) -> Result<()> {
                 "Initializing OpenTelemetry with OTLP exporter"
             );
 
-            use opentelemetry::KeyValue;
+            use opentelemetry::trace::TracerProvider as _;
             use opentelemetry_otlp::WithExportConfig;
-            use opentelemetry_sdk::{runtime, trace as sdktrace, Resource};
+            use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
             use tracing_opentelemetry::OpenTelemetryLayer;
 
-            // Create OTLP trace exporter
-            let tracer = opentelemetry_otlp::new_pipeline()
-                .tracing()
-                .with_exporter(
-                    opentelemetry_otlp::new_exporter().tonic().with_endpoint(otlp_endpoint),
+            // Create OTLP trace exporter. The batch processor exports from its
+            // own thread; the gRPC channel still needs the Tokio runtime this
+            // function is called from.
+            let exporter = opentelemetry_otlp::SpanExporter::builder()
+                .with_tonic()
+                .with_endpoint(otlp_endpoint)
+                .build()?;
+            let provider = SdkTracerProvider::builder()
+                .with_batch_exporter(exporter)
+                .with_resource(
+                    Resource::builder().with_service_name(config.service_name.clone()).build(),
                 )
-                .with_trace_config(sdktrace::config().with_resource(Resource::new(vec![
-                    KeyValue::new("service.name", config.service_name.clone()),
-                ])))
-                .install_batch(runtime::TokioCurrentThread)?;
+                .build();
+            let tracer = provider.tracer("opentelemetry-otlp");
+            opentelemetry::global::set_tracer_provider(provider);
 
             // Add OpenTelemetry layer to tracing, with its OWN filter so it
             // exports the info-level lifecycle spans regardless of the
