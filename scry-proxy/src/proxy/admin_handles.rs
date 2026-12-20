@@ -19,7 +19,7 @@ use crate::proxy::PoolManager;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
@@ -51,11 +51,24 @@ pub struct ClientEntry {
     pub database: String,
     /// Coarse lifecycle state (see [`ClientState`]).
     pub state: ClientState,
-    /// When the connection was registered.
+    /// When the connection was registered (monotonic; honest source for
+    /// elapsed-time math).
     pub connect_time: Instant,
-    /// Last time the state was touched. For 1.0 this equals `connect_time`
-    /// unless a caller cheaply updates it at a natural boundary.
+    /// Wall-clock capture of `connect_time` (`SystemTime::now()` at
+    /// registration), rendered by `SHOW CLIENTS` as a PgBouncer-style
+    /// absolute timestamp. Kept *alongside* the monotonic `Instant` —
+    /// `SystemTime` can jump with NTP corrections, so the monotonic value
+    /// stays the source of truth for durations.
+    pub connect_time_wall: SystemTime,
+    /// Last time the state was touched (monotonic). For 1.0 this equals
+    /// `connect_time` unless a caller cheaply updates it at a natural
+    /// boundary.
     pub last_request_time: Instant,
+    /// Wall-clock capture of `last_request_time`, updated by
+    /// [`ClientRegistry::touch`] and rendered as `SHOW CLIENTS`'
+    /// `request_time` column. Same monotonic/wall-clock split as
+    /// `connect_time_wall`.
+    pub last_request_wall: SystemTime,
     /// Whether the client transport was upgraded to TLS.
     pub tls: bool,
 }
@@ -146,7 +159,8 @@ impl ClientRegistry {
         matched
     }
 
-    /// Best-effort update of a live entry's coarse state and `last_request_time`.
+    /// Best-effort update of a live entry's coarse state, `last_request_time`
+    /// and `last_request_wall`.
     ///
     /// Intended for natural boundaries only (not per-query). No-op if the entry
     /// is gone.
@@ -154,6 +168,7 @@ impl ClientRegistry {
         if let Some(entry) = self.inner.write().get_mut(&conn_id) {
             entry.state = state;
             entry.last_request_time = Instant::now();
+            entry.last_request_wall = SystemTime::now();
         }
     }
 

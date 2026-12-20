@@ -9,7 +9,7 @@ use crate::proxy::{AdminHandles, ClientState, PoolManager};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A single logical database as seen from config (the default `"*"` backend
 /// plus every entry in `config.databases`), joined with the key used to look
@@ -109,6 +109,65 @@ fn client_state_str(state: ClientState) -> &'static str {
         ClientState::Active => "active",
         ClientState::Admin => "active",
     }
+}
+
+/// Render a wall-clock [`SystemTime`] as a PgBouncer-style absolute
+/// timestamp: `YYYY-MM-DD HH:MM:SS UTC` (e.g. `2026-12-20 14:03:22 UTC`).
+///
+/// PgBouncer renders `SHOW CLIENTS`/`SHOW SERVERS` `connect_time`/
+/// `request_time` through `format_time_s` (`lib/usual/time.c`), i.e.
+/// `strftime("%Y-%m-%d %H:%M:%S %Z")` in the *local* timezone. We render
+/// UTC instead: `std` has no timezone database, and pulling in `chrono`/
+/// `chrono-tz` (or libc `localtime_r` + tzfile parsing) just for two admin
+/// columns isn't worth a dependency. The shape (date + time + a 3-letter
+/// zone marker, second precision) is what drop-in tooling parses; `UTC` is
+/// the honest zone we can actually produce, and it's deterministic across
+/// containers with different `TZ` settings.
+///
+/// Times before the Unix epoch render as `before-epoch <seconds>` —
+/// unreachable in practice (registrations come from `SystemTime::now()`),
+/// but handled without `unwrap`.
+fn format_wall_time(t: SystemTime) -> String {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => format_epoch_timestamp(d.as_secs()),
+        Err(e) => format!("before-epoch {}", e.duration().as_secs()),
+    }
+}
+
+/// Civil date/time conversion from seconds-since-Unix-epoch, using
+/// Howard Hinnant's `civil_from_days` algorithm (public domain), so no
+/// external date crate is needed for this one admin column.
+fn epoch_secs_to_civil(secs: u64) -> (u64, u32, u32, u32, u32, u32) {
+    // Days and seconds-of-day since the epoch.
+    let days = secs / 86_400;
+    let secs_of_day = secs % 86_400;
+    let (year, month_no, day) = civil_from_days(days);
+    let hour = (secs_of_day / 3600) as u32;
+    let minute = ((secs_of_day % 3600) / 60) as u32;
+    let second = (secs_of_day % 60) as u32;
+    (year, month_no, day, hour, minute, second)
+}
+
+/// Days since 1970-01-01 -> (year, 1-based month, day). See
+/// `civil_from_days` in Howard Hinnant's "Three Civil Date Algorithms".
+fn civil_from_days(z: u64) -> (u64, u32, u32) {
+    // Shift the era origin so the leap-day pattern starts at a known point.
+    let z = z + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// Format `secs`-since-epoch components as `YYYY-MM-DD HH:MM:SS UTC`.
+fn format_epoch_timestamp(secs: u64) -> String {
+    let (year, month, day, hour, minute, second) = epoch_secs_to_civil(secs);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 /// Parsed admin command
@@ -536,13 +595,14 @@ impl AdminConsole {
                     port,
                     local_addr.clone(),
                     local_port.clone(),
-                    // connect_time/request_time: `ClientEntry` stores a
-                    // monotonic `Instant`, which has no wall-clock
-                    // representation, so we report the real elapsed time
-                    // since the event rather than fabricate an absolute
-                    // timestamp.
-                    format!("{:.3}s ago", entry.connect_time.elapsed().as_secs_f64()),
-                    format!("{:.3}s ago", entry.last_request_time.elapsed().as_secs_f64()),
+                    // connect_time/request_time: PgBouncer reports these as
+                    // absolute wall-clock timestamps (`format_time_s`), and
+                    // drop-in tooling parses them expecting real timestamps.
+                    // `ClientEntry` carries `SystemTime` wall-clock captures
+                    // alongside the monotonic `Instant`s; we render the UTC
+                    // absolute timestamp (see `format_wall_time`).
+                    format_wall_time(entry.connect_time_wall),
+                    format_wall_time(entry.last_request_wall),
                     // wait/wait_us/close_needed/ptr/link/remote_pid: none of
                     // these are tracked per-client today — honest zero/empty,
                     // not fabrication (candidate follow-up).
@@ -1130,5 +1190,47 @@ impl AdminConsole {
 
         let killed = self.handles.client_registry.kill_by_database(&db);
         Ok(AdminResponse::CommandComplete { tag: format!("KILL {}", killed.len()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cross-checked against PgBouncer's own test vector
+    /// (`lib/test/test_time.c`): `1226059006841546` usec renders as
+    /// `2008-11-07 11:56:46 GMT`. We render UTC (documented in
+    /// `format_wall_time`), so the expected string differs only in the
+    /// zone marker.
+    #[test]
+    fn format_wall_time_pgbench_test_vector() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_226_059_006);
+        assert_eq!(format_wall_time(t), "2008-11-07 11:56:46 UTC");
+    }
+
+    #[test]
+    fn format_wall_time_epoch_zero() {
+        assert_eq!(format_wall_time(SystemTime::UNIX_EPOCH), "1970-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn format_wall_time_leap_year() {
+        // 2024-02-29 12:34:56 UTC — leap-day handling edge case.
+        let secs = 1_709_210_096u64; // datetime(2024,2,29,12,34,56, tz=utc).timestamp()
+        assert_eq!(format_epoch_timestamp(secs), "2024-02-29 12:34:56 UTC");
+    }
+
+    #[test]
+    fn format_wall_time_before_epoch_is_honest() {
+        // Pre-epoch SystemTime must not panic; renders an honest marker.
+        let t = SystemTime::UNIX_EPOCH - Duration::from_secs(5);
+        assert_eq!(format_wall_time(t), "before-epoch 5");
+    }
+
+    #[test]
+    fn civil_date_boundaries() {
+        // Year rollover: last second of 2023, then midnight of 2024.
+        assert_eq!(format_epoch_timestamp(1_704_067_199), "2023-12-31 23:59:59 UTC");
+        assert_eq!(format_epoch_timestamp(1_704_067_200), "2024-01-01 00:00:00 UTC");
     }
 }
