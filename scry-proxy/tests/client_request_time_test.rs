@@ -124,18 +124,20 @@ async fn connect_tls_client(
 
 /// Connect a client through a UNIX socket the proxy listens on.
 ///
-/// `tokio-postgres` treats a `host` value starting with `/` as a socket path.
+/// `tokio-postgres` treats a `host` starting with `/` as a *directory* and
+/// joins `.s.PGSQL.<port>` onto it (libpq convention), so the caller binds
+/// the proxy's socket at exactly that location and passes the directory.
 /// Note: UNIX clients deliver an empty startup at registration (documented
 /// 1.0 limitation), so their registry row has empty user/database — identify
 /// them by `addr == "unix"`.
 async fn connect_unix_client(
-    socket_path: &str,
+    socket_dir: &str,
     user: &str,
     password: &str,
     dbname: &str,
 ) -> anyhow::Result<tokio_postgres::Client> {
     let (client, connection) = tokio_postgres::connect(
-        &format!("host={socket_path} user={user} password={password} dbname={dbname}"),
+        &format!("host={socket_dir} port=5432 user={user} password={password} dbname={dbname}"),
         tokio_postgres::NoTls,
     )
     .await?;
@@ -357,15 +359,19 @@ async fn extended_protocol_advances_request_time() {
 async fn unix_socket_client_request_time_advances() {
     let docker = Cli::default();
     let dir = tempfile::tempdir().expect("tempdir");
-    let socket_path = dir.path().join("scry31.sock").to_string_lossy().to_string();
+    // libpq convention: a `host` starting with `/` is a socket *directory*,
+    // and clients look for `<dir>/.s.PGSQL.<port>`. Bind the proxy's socket
+    // at exactly that location so `connect_unix_client` (passing the
+    // directory) finds it.
+    let socket_dir = dir.path().to_string_lossy().to_string();
+    let socket_path = format!("{socket_dir}/.s.PGSQL.5432");
 
     let _postgres = docker.run(rt_image()); // local keeps the container alive
     let postgres_port = _postgres.get_host_port_ipv4(5432);
-    // UNIX clients connect via the socket path, not the TCP port.
-    let (_proxy_port, handles) =
-        start_proxy(rt_config(postgres_port, Some(socket_path.clone()))).await;
+    // UNIX clients connect via the socket directory, not the TCP port.
+    let (_proxy_port, handles) = start_proxy(rt_config(postgres_port, Some(socket_path))).await;
 
-    let client = connect_unix_client(&socket_path, &RT_USER, &RT_PASSWORD, &RT_DB)
+    let client = connect_unix_client(&socket_dir, &RT_USER, &RT_PASSWORD, &RT_DB)
         .await
         .expect("unix client should connect through proxy");
 
